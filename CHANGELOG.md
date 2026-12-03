@@ -3,6 +3,11 @@
 All notable changes to `github.com/intyga-dev/sdk-go` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [2.3.2]
+
+- Requires `github.com/intyga-dev/verify-go/v2` v2.4.1 and `golang.org/x/text` v0.22.0 (was
+  v0.21.0). No change to this module's own code.
+
 ## [2.3.1]
 
 - Requires `github.com/intyga-dev/verify-go/v2` v2.4.0 (malformed witnesses refused, never
