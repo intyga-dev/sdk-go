@@ -38,6 +38,7 @@ type PolicyRule struct {
 	AutoApproveWindowStart   *string   `json:"autoApproveWindowStart"`
 	AutoApproveWindowEnd     *string   `json:"autoApproveWindowEnd"`
 	RequireEnrolledDevice    bool      `json:"requireEnrolledDevice,omitempty"` // DIV §4.3.2; false is the reference's absent
+	RequirePostQuantum       bool      `json:"requirePostQuantum,omitempty"`    // ADR 032; false is the reference's absent
 }
 
 // ApprovalPolicyConflict reports a policy that cannot be resolved without guessing. Fields names the
@@ -119,6 +120,9 @@ func LostApprovalConstraints(selected, other PolicyRule) []string {
 	if other.RequireEnrolledDevice && !selected.RequireEnrolledDevice {
 		lost = append(lost, "requireEnrolledDevice")
 	}
+	if other.RequirePostQuantum && !selected.RequirePostQuantum {
+		lost = append(lost, "requirePostQuantum")
+	}
 	if len(other.AllowedAaguids) > 0 && (len(selected.AllowedAaguids) == 0 || !subset(selected.AllowedAaguids, other.AllowedAaguids)) {
 		lost = append(lost, "allowedAaguids")
 	}
@@ -144,6 +148,7 @@ func LostApprovalConstraints(selected, other PolicyRule) []string {
 			selected.RequiredApprovals != other.RequiredApprovals ||
 			selected.RequireHardwareKey != other.RequireHardwareKey ||
 			selected.RequireEnrolledDevice != other.RequireEnrolledDevice ||
+			selected.RequirePostQuantum != other.RequirePostQuantum ||
 			selected.RequesterCannotApprove != other.RequesterCannotApprove ||
 			selected.RequireAttestedRequester != other.RequireAttestedRequester ||
 			!sameSet(a, b) ||

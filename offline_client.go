@@ -20,7 +20,12 @@ type GatewayRefusedError struct {
 	// StatusCode is the HTTP status the gateway answered with.
 	StatusCode int
 	// Body is the response body, as text.
-	Body    string
+	Body string
+	// Refusal is WHY the gateway refused a Consume or a Withdraw: the closed code it named in the
+	// x-intyga-refusal response header, one of AuthorizationRefusals. Empty when the header is absent,
+	// repeated, or holds anything outside that list (the match is case-sensitive) — still a refusal,
+	// with no stated cause.
+	Refusal string
 	message string
 }
 

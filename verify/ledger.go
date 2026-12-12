@@ -380,7 +380,7 @@ func ParseAnchorTimestampMs(ts string) (int64, bool) {
 func IsWellFormedAnchor(a AnchorInput) bool {
 	_, okTime := ParseAnchorTimestampMs(a.Timestamp)
 	// §5.2 algorithm registry: the label is signed, so any other one is not a §5.2 anchor at all.
-	registered := a.Algorithm == "ES256" || a.Algorithm == "Ed25519" || a.Algorithm == "RSA-PSS"
+	registered := a.Algorithm == "ES256" || a.Algorithm == "Ed25519" || a.Algorithm == "RSA-PSS" || a.Algorithm == MLDSA65
 	return registered && isHash64(a.DailyRoot) && okTime && anchorSeqPattern.MatchString(a.SeqStart) &&
 		anchorSeqPattern.MatchString(a.SeqEnd) && isHash64(a.ChainHash)
 }
@@ -408,7 +408,7 @@ type SignedAnchor struct {
 	Signature string `json:"signature"`
 }
 
-// VerifyAnchorSignature verifies one ES256, Ed25519 or RSA-PSS anchor under a caller-pinned
+// VerifyAnchorSignature verifies one ES256, Ed25519, RSA-PSS or ML-DSA-65 anchor under a caller-pinned
 // SPKI public key. VerifyAnchorQuorum additionally evaluates distinct issuer trust and threshold.
 //
 // The signed MESSAGE is the raw 32-byte digest, never its 64-character hex text; ES256 then applies
@@ -434,6 +434,12 @@ func VerifyAnchorSignature(anchor SignedAnchor, spkiB64 string) bool {
 	}
 	digest := anchorDigest(anchor.AnchorInput)
 	switch anchor.Algorithm {
+	case MLDSA65:
+		// ADR 032: pure ML-DSA-65, empty context, over the raw 32-byte digest (like Ed25519). The key is
+		// pinned to an exact ML-DSA-65 SPKI, so another parameter set (ML-DSA-44 included) or any other
+		// key type never verifies under this label; the signature must be exactly 3309 bytes. A build
+		// without ML-DSA refuses (false), so the anchor never counts.
+		return VerifyMLDSA65SPKI(keyDER, digest[:], sig)
 	case "ES256":
 		pub, err := parseSpkiP256(keyDER)
 		return err == nil && verifyEcdsaSignature(pub, digest[:], sig)

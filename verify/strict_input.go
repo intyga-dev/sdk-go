@@ -105,7 +105,13 @@ func canonicalTextProblem(text string) string {
 // signingKeyIdentity fingerprints a trusted key for the one-key-one-person rule (DIV §4.4.6). P-256
 // keys compare by public point, so COSE and SPKI encodings of one credential match; other encodings
 // compare by decoded bytes, and undecodable text by itself (signature verification fails closed).
+//
+// ADR 032: a dual key's identity is its P-256 component's point, so a dual key, its P-256 component
+// and two dual keys sharing one P-256 point are one key for counting.
 func signingKeyIdentity(key string) string {
+	if point := dualKeyP256Point(key); point != nil {
+		return hex.EncodeToString(point)
+	}
 	fingerprint := key
 	if b, err := decodeBase64Flexible(key); err == nil {
 		fingerprint = string(b)

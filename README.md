@@ -140,6 +140,14 @@ v1 runtime, session and budget gate; that integration remains in the TypeScript 
 - `Authorize` / `Status` / `Consume` — the individual steps (create, poll, execution-time re-bind).
   `Authorize` requires `Target`; `Consume` takes `(ctx, nonce, target, actionType, params)` and must be
   given the same target the approval was bound to.
+- `Withdraw(ctx, nonce, reason)` — take a challenge you requested back before it is redeemed:
+  `PENDING` or `APPROVED` becomes `WITHDRAWN` (`StatusWithdrawn`: terminal, and it does not
+  authorize), the gateway refuses any later `Consume`, and the ledger records that the requester stood
+  down and why. `reason` is one of `WithdrawReasons` (`WithdrawNotNeeded`, `WithdrawExecutionRefused`,
+  `WithdrawSuperseded`); anything else is refused locally, before any request. It records what the
+  requester said, not the approver changing their mind. A receipt already fetched still verifies
+  offline until its signed expiry, so a relying party that verifies offline keeps its own used-nonce
+  record. Idempotent.
 - `Verify(ctx, documentHash)` — public witness lookup.
 - `ReportDispatched(ctx, nonce, evidenceWithinSeconds)` / `SubmitEvidence(ctx, nonce, statement, signature)`
   — DEWP 1.1 §4.7 execution evidence: report that the consumed action was sent, then relay a statement
@@ -166,7 +174,10 @@ v1 runtime, session and budget gate; that integration remains in the TypeScript 
   gateway's `expires_in` (and once more on a 401), so a long-lived client needs no refresh logic of
   its own; an explicit `Token` is used as-is.
 - A non-2xx gateway answer is returned as a `*GatewayRefusedError` (status code and body), and a
-  gateway that could not be reached at all as a `*GatewayUnreachableError`.
+  gateway that could not be reached at all as a `*GatewayUnreachableError`. A refused `Consume` or
+  `Withdraw` is a 409 whose `Refusal` field names the cause: the closed code from the
+  `x-intyga-refusal` response header, one of `AuthorizationRefusals` (`already_used`, `withdrawn`,
+  `action_mismatch`, …). It is empty when the header is absent or holds a code outside that list.
 
 ### Offline approval (DIV §5a)
 
@@ -201,6 +212,14 @@ but no offline challenge can be created under it and no delegation satisfies it:
 never an enrolled approver device key. For online receipts under such a policy, pass
 `TrustAnchorEnrolledDeviceKeys(file)` from a parsed online trust-anchor file as
 `verify.Expected.EnrolledDeviceKeys`.
+
+A rule with `requirePostQuantum` (ADR 032, version 3 bundles only) resolves with the field set, but
+no offline challenge can be created under it. `VerifyTrustBundleWithPQ` and `LoadTrustBundle` verify
+the bundle's ML-DSA-65 co-signature (`trust-bundle-pq.jws`) whenever a gateway ML-DSA-65 key is pinned
+(`gateway-pq-key.jwk.json`, an AKP JWK); without a pinned key nothing changes. A dual offline key — a
+`DualPrivateKey`, or a PEM with exactly two PKCS#8 blocks (P-256, then ML-DSA-65; `GenerateDualOfflineKey`
+writes one) — signs an `ES256+ML-DSA-65` witness, and `OfflineSigningKeyProof` produces its proof of
+possession. All of this needs a Go 1.27 or later toolchain; an older one refuses with a stated reason.
 
 ## Also available in
 - TypeScript — [`@intyga/sdk`](https://github.com/intyga-dev/sdk)

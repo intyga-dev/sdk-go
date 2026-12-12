@@ -158,6 +158,10 @@ type ApprovalRequirement struct {
 	// only for div-intent-verification payloads and never together with a hardware requirement. Under
 	// it only an ES256 witness under one of the caller's Expected.EnrolledDeviceKeys counts.
 	RequireEnrolledDevice bool `json:"requireEnrolledDevice,omitempty"`
+	// RequirePostQuantum is ADR 032 / DIV §4.3.2 "Post-quantum witnesses": serialized only when true,
+	// and then as the literal `true`. Defined only for div-intent-verification payloads and never
+	// together with a hardware requirement. Under it only an ES256+ML-DSA-65 witness counts.
+	RequirePostQuantum bool `json:"requirePostQuantum,omitempty"`
 	// excludedSignerDIDsNull records a present-but-null excludedSignerDids, which encoding/json
 	// would otherwise collapse into the nil pointer of an absent field (DIV §4.3.2: refused, not dropped).
 	excludedSignerDIDsNull bool
@@ -165,6 +169,8 @@ type ApprovalRequirement struct {
 	// but the literal `true` (false, null, a string, ...). A bool cannot tell present-false from
 	// absent, and DIV §4.3.2 refuses the former rather than dropping it.
 	requireEnrolledDeviceMalformed bool
+	// requirePostQuantumMalformed is the requirePostQuantum twin of requireEnrolledDeviceMalformed.
+	requirePostQuantumMalformed bool
 }
 
 // UnmarshalJSON keeps a present-but-null excludedSignerDids distinguishable from an absent one, and a
@@ -176,6 +182,7 @@ func (r *ApprovalRequirement) UnmarshalJSON(data []byte) error {
 	var decoded struct {
 		requirementFields
 		RequireEnrolledDevice json.RawMessage `json:"requireEnrolledDevice"`
+		RequirePostQuantum    json.RawMessage `json:"requirePostQuantum"`
 	}
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
@@ -189,6 +196,15 @@ func (r *ApprovalRequirement) UnmarshalJSON(data []byte) error {
 			r.RequireEnrolledDevice = true
 		} else {
 			r.requireEnrolledDeviceMalformed = true
+		}
+	}
+	r.RequirePostQuantum = false
+	r.requirePostQuantumMalformed = false
+	if decoded.RequirePostQuantum != nil {
+		if strings.TrimSpace(string(decoded.RequirePostQuantum)) == "true" {
+			r.RequirePostQuantum = true
+		} else {
+			r.requirePostQuantumMalformed = true
 		}
 	}
 	return nil
@@ -224,6 +240,41 @@ func enrolledDeviceStructureProblem(requirement ApprovalRequirement, ordinary bo
 	return ""
 }
 
+// ADR 032 / DIV §5 step 3f refusal texts. Identical in every port (pinned by
+// verifier-parity-vectors.json).
+const (
+	PostQuantumMalformedReason    = "requirement.requirePostQuantum must be omitted or true (DIV §4.3.2)"
+	PostQuantumOrdinaryOnlyReason = "requirePostQuantum is defined only for ordinary approval intents (DIV §4.3.2)"
+	PostQuantumWithHardwareReason = "requirePostQuantum cannot be combined with requireHardwareKey or allowedAaguids (DIV §4.3.2)"
+)
+
+// postQuantumStructureProblem is DIV §5 step 3f (ADR 032), the requirePostQuantum twin of
+// enrolledDeviceStructureProblem: value, payload kind, hardware combination — in that order.
+func postQuantumStructureProblem(requirement ApprovalRequirement, ordinary bool) string {
+	if requirement.requirePostQuantumMalformed {
+		return PostQuantumMalformedReason
+	}
+	if !requirement.RequirePostQuantum {
+		return ""
+	}
+	if !ordinary {
+		return PostQuantumOrdinaryOnlyReason
+	}
+	if requirement.RequiresHardwareCredential() {
+		return PostQuantumWithHardwareReason
+	}
+	return ""
+}
+
+// signedFlagStructureProblem is DIV §5 steps 3e then 3f: the enrolled-device and post-quantum
+// structural checks, in that order.
+func signedFlagStructureProblem(requirement ApprovalRequirement, ordinary bool) string {
+	if why := enrolledDeviceStructureProblem(requirement, ordinary); why != "" {
+		return why
+	}
+	return postQuantumStructureProblem(requirement, ordinary)
+}
+
 // enrolledDeviceFingerprints is DIV §5 step 3e, list half: the caller's enrolled device keys as key
 // fingerprints (so SPKI and COSE spellings of one key match, like the one-key-one-person rule), or a
 // refusal reason. Only consulted under a signed requireEnrolledDevice; a malformed list is refused
@@ -242,7 +293,7 @@ func enrolledDeviceFingerprints(keys []string) (map[string]bool, string) {
 	}
 	out := make(map[string]bool, len(keys))
 	for _, key := range keys {
-		out[signingKeyIdentity(key)] = true
+		out[enrolledKeyIdentity(key)] = true
 	}
 	return out, ""
 }
@@ -371,6 +422,8 @@ type RequirementFloor struct {
 	RequireHardwareKey bool `json:"requireHardwareKey"`
 	// When true, the signed requirement must also demand an enrolled approver device (DIV §4.3.2).
 	RequireEnrolledDevice bool `json:"requireEnrolledDevice"`
+	// When true, the signed requirement must also demand a post-quantum witness (ADR 032).
+	RequirePostQuantum bool `json:"requirePostQuantum"`
 	// When present, the signed exclusion set must be present and include every DID in this floor.
 	ExcludedSignerDIDs *[]string `json:"excludedSignerDids,omitempty"`
 	// malformedFlag records a floor decoded from JSON whose boolean flag was present but not a JSON
@@ -388,6 +441,7 @@ func (f *RequirementFloor) UnmarshalJSON(data []byte) error {
 		RequesterCannotApprove json.RawMessage `json:"requesterCannotApprove"`
 		RequireHardwareKey     json.RawMessage `json:"requireHardwareKey"`
 		RequireEnrolledDevice  json.RawMessage `json:"requireEnrolledDevice"`
+		RequirePostQuantum     json.RawMessage `json:"requirePostQuantum"`
 	}
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
@@ -410,6 +464,7 @@ func (f *RequirementFloor) UnmarshalJSON(data []byte) error {
 	f.RequesterCannotApprove = flag(decoded.RequesterCannotApprove)
 	f.RequireHardwareKey = flag(decoded.RequireHardwareKey)
 	f.RequireEnrolledDevice = flag(decoded.RequireEnrolledDevice)
+	f.RequirePostQuantum = flag(decoded.RequirePostQuantum)
 	return nil
 }
 
@@ -465,6 +520,9 @@ func checkRequirementFloor(signed ApprovalRequirement, floor *RequirementFloor) 
 	}
 	if floor.RequireEnrolledDevice && !signed.RequireEnrolledDevice {
 		return false, WeakerRequirementReason + ": it does not require an enrolled approver device (DIV §5 step 3d)"
+	}
+	if floor.RequirePostQuantum && !signed.RequirePostQuantum {
+		return false, WeakerRequirementReason + ": it does not require a post-quantum witness (DIV §5 step 3d)"
 	}
 	return true, ""
 }
@@ -1072,6 +1130,14 @@ func canonicalCommon(requester RequesterIdentity, requirement ApprovalRequiremen
 			return nil, nil, errors.New(EnrolledDeviceWithHardwareReason)
 		}
 	}
+	if requirement.RequirePostQuantum {
+		if !ordinary {
+			return nil, nil, errors.New(PostQuantumOrdinaryOnlyReason)
+		}
+		if requirement.RequiresHardwareCredential() {
+			return nil, nil, errors.New(PostQuantumWithHardwareReason)
+		}
+	}
 	var attestation interface{}
 	if requester.Attestation != nil {
 		attestation = map[string]interface{}{
@@ -1121,6 +1187,9 @@ func canonicalCommon(requester RequesterIdentity, requirement ApprovalRequiremen
 	// Only as the literal true: one policy has one encoding, and `false` is never emitted.
 	if requirement.RequireEnrolledDevice {
 		requirementObject["requireEnrolledDevice"] = true
+	}
+	if requirement.RequirePostQuantum {
+		requirementObject["requirePostQuantum"] = true
 	}
 	return requesterObject, requirementObject, nil
 }
@@ -1466,7 +1535,7 @@ func VerifyApprovalReceipt(receipt ApprovalReceipt, expected Expected, opts Veri
 	}
 	// DIV §5 step 3e, structural half: an offline intent cannot carry requireEnrolledDevice, and an
 	// ordinary one carries it only as `true` without a hardware requirement.
-	if why := enrolledDeviceStructureProblem(*fields.Requirement, !offline); why != "" {
+	if why := signedFlagStructureProblem(*fields.Requirement, !offline); why != "" {
 		return VerifyResult{OK: false, Reason: why}
 	}
 	if ok, reason := checkRequirementFloor(*fields.Requirement, expected.Requirement); !ok {
@@ -1744,10 +1813,17 @@ func VerifyApprovalReceipt(receipt ApprovalReceipt, expected Expected, opts Veri
 				continue
 			}
 		}
-		// DIV §5 step 7: under requireEnrolledDevice only an ES256 witness under one of the caller's
-		// enrolled device keys counts. The key compared is the TRUSTED one it verified under.
+		// ADR 032 (DIV §5 step 7 analogue): under requirePostQuantum only a verified dual witness counts.
+		if fields.Requirement.RequirePostQuantum && (w.SigAlg == nil || *w.SigAlg != DualSigAlg) {
+			failures = append(failures, fmt.Sprintf(
+				"signer %s did not sign with an ES256+ML-DSA-65 witness, but the signed policy requires a post-quantum witness", w.SignerDID))
+			continue
+		}
+		// DIV §5 step 7: under requireEnrolledDevice only an ES256 (or dual) witness under one of the
+		// caller's enrolled device keys counts. The key compared is the TRUSTED one it verified under,
+		// by exact identity: a dual key and its P-256 component are different enrolled keys.
 		if enrolledDevices != nil &&
-			((w.SigAlg != nil && *w.SigAlg == "WEBAUTHN") || !enrolledDevices[signingKeyIdentity(matchedKey)]) {
+			((w.SigAlg != nil && *w.SigAlg == "WEBAUTHN") || !enrolledDevices[enrolledKeyIdentity(matchedKey)]) {
 			failures = append(failures, fmt.Sprintf(
 				"signer %s did not sign with an enrolled approver device key, but the signed policy requires one", w.SignerDID))
 			continue
@@ -1901,7 +1977,7 @@ func VerifyDelegation(receipt ApprovalReceipt, expected Expected, opts VerifyOpt
 		return VerifyResult{OK: false, Reason: reason}, nil
 	}
 	// DIV §5 step 3e: this payload kind can never carry requireEnrolledDevice.
-	if why := enrolledDeviceStructureProblem(*fields.Requirement, false); why != "" {
+	if why := signedFlagStructureProblem(*fields.Requirement, false); why != "" {
 		return VerifyResult{OK: false, Reason: why}, nil
 	}
 	if ok, reason := checkRequirementFloor(*fields.Requirement, expected.Requirement); !ok {
@@ -2129,6 +2205,18 @@ func verifyWitness(w ApprovalWitness, trustedKey string, receipt ApprovalReceipt
 	if w.SigAlg != nil && *w.SigAlg == "AUTO_APPROVED" {
 		return "unsupported witness signature algorithm"
 	}
+	// ADR 032: the dual label is recognised (case-sensitively), so it is verified as dual or refused —
+	// never retried as ES256. A trusted P-256-only key fails the dual layout check, and (below) a
+	// trusted dual key never verifies a plain ES256 witness: parseSpkiP256 refuses trailing bytes.
+	if w.SigAlg != nil && *w.SigAlg == DualSigAlg {
+		if !mlDsaSupported {
+			return MLDSAUnsupportedReason
+		}
+		if VerifyDualSignature(trustedKey, receipt.CanonicalPayload, w.Signature) {
+			return ""
+		}
+		return dualSignatureMismatch
+	}
 	if w.SigAlg != nil && *w.SigAlg == "WEBAUTHN" {
 		return verifyWebAuthnWitness(w, trustedKey, receipt, opts)
 	}
@@ -2151,7 +2239,9 @@ func verifyWitness(w ApprovalWitness, trustedKey string, receipt ApprovalReceipt
 	return ""
 }
 
-// parseSpkiP256 parses a base64-decoded SPKI/PKIX public key and asserts it is P-256.
+// parseSpkiP256 parses a base64-decoded SPKI/PKIX public key and asserts it is P-256. The SPKI must be
+// exact: x509.ParsePKIXPublicKey refuses trailing bytes, so a 2065-byte dual key (ADR 032) never
+// imports as its P-256 component and never verifies a plain ES256 signature.
 func parseSpkiP256(der []byte) (*ecdsa.PublicKey, error) {
 	pub, err := x509.ParsePKIXPublicKey(der)
 	if err != nil {

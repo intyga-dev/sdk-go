@@ -14,7 +14,9 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"math"
@@ -58,6 +60,9 @@ type offlineVectors struct {
 		ReasonPrefix *string         `json:"reasonPrefix"`
 		// GatewayJWK, when present, replaces the top-level pinned key for this case.
 		GatewayJWK json.RawMessage `json:"gatewayJwk"`
+		// ADR 032: the co-signature and the pinned ML-DSA-65 key (present exactly when pinned).
+		PQSignature  string          `json:"pqSignature"`
+		GatewayPQJWK json.RawMessage `json:"gatewayPqJwk"`
 	} `json:"trustBundle"`
 	BundleAnchor []struct {
 		Name           string               `json:"name"`
@@ -148,8 +153,9 @@ type offlineVectors struct {
 		Name     string `json:"name"`
 		Envelope string `json:"envelope"`
 		Signer   struct {
-			Person string `json:"person"`
-			Key    string `json:"key"`
+			Person  string `json:"person"`
+			Key     string `json:"key"`
+			DualKey string `json:"dualKey"` // ADR 032: names a dualKeys entry
 		} `json:"signer"`
 		SignerDID    string  `json:"signerDid"`
 		AsOf         string  `json:"asOf"`
@@ -178,7 +184,11 @@ type offlineVectors struct {
 			Person   string  `json:"person"`
 			Key      string  `json:"key"`
 			ClaimDid string  `json:"claimDid"`
+			DualKey  string  `json:"dualKey"`
 		} `json:"signers"`
+		GatewayJWK          json.RawMessage   `json:"gatewayJwk"`
+		PQSignature         *string           `json:"pqSignature"`
+		GatewayPQJWK        json.RawMessage   `json:"gatewayPqJwk"`
 		Delegation          string            `json:"delegation"`
 		RequesterDID        string            `json:"requesterDid"`
 		DelegationArtifacts []json.RawMessage `json:"delegationArtifacts"`
@@ -194,6 +204,60 @@ type offlineVectors struct {
 			ViaDelegation *string  `json:"viaDelegation"`
 		} `json:"expect"`
 	} `json:"offlineApproval"`
+	// DualKeys are ADR 032 dual offline keys: P-256 from p256Seed (keyDerivation), ML-DSA-65 from
+	// xi = SHA-256(UTF-8(mlDsaSeed)); publicKey is the 2065-byte dual encoding.
+	DualKeys map[string]vectorDualKey `json:"dualKeys"`
+}
+
+type vectorDualKey struct {
+	DID       string `json:"did"`
+	P256Seed  string `json:"p256Seed"`
+	MLDSASeed string `json:"mlDsaSeed"`
+	PublicKey string `json:"publicKey"`
+}
+
+func (v *offlineVectors) dualKey(t *testing.T, id string) vectorDualKey {
+	t.Helper()
+	k, ok := v.DualKeys[id]
+	if !ok {
+		t.Fatalf("no dual key %s", id)
+	}
+	return k
+}
+
+// dualKeyPEM is the dual key as the two-block PEM a dual offline key file holds: P-256 PKCS#8, then
+// the ML-DSA-65 seed-only PKCS#8 (RFC 9881 `seed [0]`) carrying xi = SHA-256(UTF-8(mlDsaSeed)).
+// Building it needs no ML-DSA implementation.
+func dualKeyPEM(t *testing.T, k vectorDualKey) string {
+	t.Helper()
+	ecDER, err := x509.MarshalPKCS8PrivateKey(keyFromSeed(t, k.P256Seed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	xi := sha256.Sum256([]byte(k.MLDSASeed))
+	prefix, _ := hex.DecodeString("3034020100300b060960864801650304031204228020")
+	mlDER := append(prefix, xi[:]...)
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: ecDER})) +
+		string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: mlDER}))
+}
+
+// dualWitnessEnvelope signs payload with a vector dual key. Without ML-DSA (Go < 1.27) the ML-DSA half
+// is zero bytes: the witness is then well-formed and must be refused as unsupported, never counted.
+func (v *offlineVectors) dualWitnessEnvelope(t *testing.T, id, payload string) string {
+	t.Helper()
+	k := v.dualKey(t, id)
+	var sig string
+	if ml := mlDsaSignerFromSeed(t, k.MLDSASeed); ml != nil {
+		var err error
+		if sig, err = verify.SignDual(payload, keyFromSeed(t, k.P256Seed), ml); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		ec, _ := base64.StdEncoding.DecodeString(signES256(t, keyFromSeed(t, k.P256Seed), payload))
+		sig = base64.StdEncoding.EncodeToString(append(ec, make([]byte, verify.MLDSA65SignatureLength)...))
+	}
+	alg := verify.DualSigAlg
+	return EncodeSignatureEnvelope(verify.ApprovalWitness{SignerDID: k.DID, SignerPublicKey: k.PublicKey, Signature: sig, SigAlg: &alg})
 }
 
 func loadOfflineVectors(t *testing.T) *offlineVectors {
@@ -370,6 +434,37 @@ func TestOfflineVectors(t *testing.T) {
 	V := loadOfflineVectors(t)
 	gatewayJWK := V.GatewayJWK
 	cases := 0
+	// unsupportedRefusals counts ADR 032 cases refused as unsupported on a build without ML-DSA.
+	unsupportedRefusals := 0
+
+	t.Run("derives every published dual key from its seeds", func(t *testing.T) {
+		if len(V.DualKeys) == 0 {
+			t.Fatal("no dualKeys in the vector file")
+		}
+		for id, k := range V.DualKeys {
+			cases++
+			raw, err := base64.StdEncoding.DecodeString(k.PublicKey)
+			if err != nil || len(raw) != verify.DualPublicKeyLength {
+				t.Fatalf("%s: malformed dual key", id)
+			}
+			ecSPKI, _ := x509.MarshalPKIXPublicKey(&keyFromSeed(t, k.P256Seed).PublicKey)
+			if base64.StdEncoding.EncodeToString(raw[:verify.P256SPKILength]) != base64.StdEncoding.EncodeToString(ecSPKI) {
+				t.Errorf("%s: P-256 half does not derive from p256Seed", id)
+			}
+			ml := mlDsaSignerFromSeed(t, k.MLDSASeed)
+			if ml == nil {
+				continue // the ML-DSA half needs Go 1.27+
+			}
+			got, err := verify.EncodeDualPublicKey(&keyFromSeed(t, k.P256Seed).PublicKey, ml.Public())
+			if err != nil || got != k.PublicKey {
+				t.Errorf("%s: derived %s… (%v), published %s…", id, got[:min(len(got), 40)], err, k.PublicKey[:40])
+			}
+			// The two-block PEM reads back to the same dual key.
+			if dual, why := readDualPrivateKey(dualKeyPEM(t, k)); why != "" || dual == nil || dual.publicKey != k.PublicKey {
+				t.Errorf("%s: dual PEM does not read back (%s)", id, why)
+			}
+		}
+	})
 
 	t.Run("derives every published key from its seed", func(t *testing.T) {
 		for id, p := range V.People {
@@ -393,7 +488,19 @@ func TestOfflineVectors(t *testing.T) {
 			if len(c.GatewayJWK) > 0 {
 				jwk = c.GatewayJWK
 			}
-			b, err := VerifyTrustBundle(c.JWS, jwk, mustTime(t, c.AsOf))
+			var pq *TrustBundlePQ
+			if c.GatewayPQJWK != nil {
+				pq = &TrustBundlePQ{Signature: c.PQSignature, GatewayJWK: c.GatewayPQJWK}
+			}
+			b, err := VerifyTrustBundleWithPQ(c.JWS, jwk, mustTime(t, c.AsOf), pq)
+			// A build without ML-DSA refuses every bundle under a pinned ML-DSA-65 key, after RS256.
+			if pq != nil && !verify.MLDSASupported() && (c.Reason == nil || *c.Reason != "trust bundle signature does not verify against the pinned gateway key") {
+				if err == nil || err.Error() != PQUnsupportedReason {
+					t.Errorf("%s: want %q on a build without ML-DSA, got %v", c.Name, PQUnsupportedReason, err)
+				}
+				unsupportedRefusals++
+				continue
+			}
 			if (err == nil) != c.OK {
 				t.Errorf("%s: ok=%v want %v (%v)", c.Name, err == nil, c.OK, err)
 				continue
@@ -659,6 +766,45 @@ func TestOfflineVectors(t *testing.T) {
 	t.Run("signChallenge", func(t *testing.T) {
 		for _, c := range V.SignChallenge {
 			cases++
+			if c.Signer.DualKey != "" {
+				k := V.dualKey(t, c.Signer.DualKey)
+				var key interface{} = dualKeyPEM(t, k)
+				if ml := mlDsaSignerFromSeed(t, k.MLDSASeed); ml != nil {
+					key = DualPrivateKey{P256: keyFromSeed(t, k.P256Seed), MLDSA: ml}
+				}
+				signed, err := SignChallengeEnvelope(c.Envelope, SignChallengeOptions{PrivateKey: key, SignerDID: c.SignerDID, AsOf: mustTime(t, c.AsOf)})
+				if !verify.MLDSASupported() {
+					if err == nil || err.Error() != DualKeyUnsupportedReason {
+						t.Errorf("%s: want %q on a build without ML-DSA, got %v", c.Name, DualKeyUnsupportedReason, err)
+					}
+					unsupportedRefusals++
+					continue
+				}
+				if (err == nil) != c.OK {
+					t.Errorf("%s: ok=%v want %v (%v)", c.Name, err == nil, c.OK, err)
+					continue
+				}
+				if err != nil {
+					assertReason(t, c.Name, c.Reason, c.ReasonPrefix, err)
+					continue
+				}
+				w, err := DecodeSignatureEnvelope(signed.Envelope)
+				if err != nil {
+					t.Fatalf("%s: %v", c.Name, err)
+				}
+				if w.SignerDID != c.Expect.SignerDID || w.SignerPublicKey != c.Expect.SignerPublicKey ||
+					w.SigAlg == nil || *w.SigAlg != c.Expect.SigAlg {
+					t.Errorf("%s: witness %+v want %+v", c.Name, w, c.Expect)
+				}
+				decoded, err := DecodeChallengeEnvelope(c.Envelope)
+				if err != nil {
+					t.Fatalf("%s: %v", c.Name, err)
+				}
+				if !verify.VerifyDualSignature(c.Expect.SignerPublicKey, decoded.CanonicalPayload, w.Signature) {
+					t.Errorf("%s: dual signature does not verify", c.Name)
+				}
+				continue
+			}
 			signed, err := SignChallengeEnvelope(c.Envelope, SignChallengeOptions{
 				PrivateKey: keyFromSeed(t, V.key(t, c.Signer.Person, c.Signer.Key).Seed),
 				SignerDID:  c.SignerDID,
@@ -712,8 +858,26 @@ func TestOfflineVectors(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "trust-bundle.jws"), []byte(bundleJWS), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(dir, "gateway-key.jwk.json"), V.GatewayJWK, 0o600); err != nil {
+			caseJWK := V.GatewayJWK
+			if len(c.GatewayJWK) > 0 {
+				caseJWK = c.GatewayJWK
+			}
+			if err := os.WriteFile(filepath.Join(dir, "gateway-key.jwk.json"), caseJWK, 0o600); err != nil {
 				t.Fatal(err)
+			}
+			if c.PQSignature != nil {
+				if err := os.WriteFile(filepath.Join(dir, "trust-bundle-pq.jws"), []byte(*c.PQSignature), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.GatewayPQJWK != nil {
+				if err := os.WriteFile(filepath.Join(dir, "gateway-pq-key.jwk.json"), c.GatewayPQJWK, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			usesPQ := c.GatewayPQJWK != nil
+			for _, s := range c.Signers {
+				usesPQ = usesPQ || s.DualKey != ""
 			}
 			delegationDir := ""
 			if c.Delegation != "" || len(c.DelegationArtifacts) > 0 {
@@ -763,6 +927,10 @@ func TestOfflineVectors(t *testing.T) {
 							out = append(out, *s.Raw)
 							continue
 						}
+						if s.DualKey != "" {
+							out = append(out, V.dualWitnessEnvelope(t, s.DualKey, ch.CanonicalPayload))
+							continue
+						}
 						claim := s.Person
 						if s.ClaimDid != "" {
 							claim = s.ClaimDid
@@ -779,6 +947,14 @@ func TestOfflineVectors(t *testing.T) {
 					return out, nil
 				},
 			})
+			// A build without ML-DSA refuses a pinned ML-DSA-65 bundle key and never counts a dual witness.
+			if usesPQ && !verify.MLDSASupported() {
+				if err == nil || !(strings.Contains(err.Error(), PQUnsupportedReason) || strings.Contains(err.Error(), verify.MLDSAUnsupportedReason)) {
+					t.Errorf("%s: want an ML-DSA unsupported refusal, got %v", c.Name, err)
+				}
+				unsupportedRefusals++
+				continue
+			}
 			if (err == nil) != c.OK {
 				t.Errorf("%s: ok=%v want %v (%v)", c.Name, err == nil, c.OK, err)
 				continue
@@ -829,6 +1005,12 @@ func TestOfflineVectors(t *testing.T) {
 		if n == 0 {
 			t.Errorf("vector section %s is empty — the file shape changed", name)
 		}
+	}
+	if !verify.MLDSASupported() {
+		if unsupportedRefusals == 0 {
+			t.Error("no ADR 032 case was refused as unsupported on a build without ML-DSA")
+		}
+		t.Logf("build without ML-DSA: %d ADR 032 case(s) refused as unsupported", unsupportedRefusals)
 	}
 	t.Logf("ran %d offline-approval vector cases", cases)
 }

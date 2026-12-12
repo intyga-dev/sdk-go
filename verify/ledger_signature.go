@@ -43,11 +43,15 @@ func VerifyAuditSignatureWithEvidence(c AuditLeaf, p *AuditSignaturePolicy, e *E
 		return result("not_applicable", "No human signature is declared.")
 	}
 	alg := *c.SigAlg
-	if alg != "ES256" && alg != "WEBAUTHN" {
+	if alg != "ES256" && alg != "WEBAUTHN" && alg != DualSigAlg {
 		return result("not_checked", "Unsupported signature algorithm.")
 	}
 	if c.Signature == nil || *c.Signature == "" || c.SignedPayload == nil || *c.SignedPayload == "" {
 		return result("not_checked", "Signature or signed payload is missing.")
+	}
+	// ADR 032: a build without ML-DSA reports a dual leaf unchecked, with the reason — never invalid.
+	if alg == DualSigAlg && !mlDsaSupported {
+		return result("not_checked", MLDSAUnsupportedReason)
 	}
 	if (p != nil || e != nil) && IsExecutionEvidenceLeaf(c) {
 		if alg != "ES256" {
@@ -58,11 +62,17 @@ func VerifyAuditSignatureWithEvidence(c AuditLeaf, p *AuditSignaturePolicy, e *E
 		}
 		return VerifyEvidenceSignature(c, e, anchoredTimeMs)
 	}
-	if p == nil && alg == "ES256" {
+	if p == nil && (alg == "ES256" || alg == DualSigAlg) {
 		if c.SignerPublicKey == nil || *c.SignerPublicKey == "" {
 			return result("not_checked", "Signer public key is missing.")
 		}
-		if VerifyEmbeddedSignature(c) {
+		var embeddedOK bool
+		if alg == DualSigAlg {
+			embeddedOK = VerifyDualSignature(*c.SignerPublicKey, *c.SignedPayload, *c.Signature)
+		} else {
+			embeddedOK = VerifyEmbeddedSignature(c)
+		}
+		if embeddedOK {
 			return result("verified", "Signature valid under embedded key; signer identity is not established.")
 		}
 		return result("invalid", "Signature does not verify.")
@@ -95,7 +105,10 @@ func VerifyAuditSignatureWithEvidence(c AuditLeaf, p *AuditSignaturePolicy, e *E
 	}
 	for _, key := range keys {
 		valid := false
-		if alg == "ES256" {
+		if alg == DualSigAlg {
+			// ADR 032: a dual leaf verifies from the Core preimage (signedPayload gives M), both halves.
+			valid = VerifyDualSignature(key, *c.SignedPayload, *c.Signature)
+		} else if alg == "ES256" {
 			clone := c
 			clone.SignerPublicKey = &key
 			valid = VerifyEmbeddedSignature(clone)

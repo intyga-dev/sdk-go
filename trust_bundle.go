@@ -17,6 +17,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,9 +44,98 @@ const DivTrustBundleType = "div-trust-bundle-v1"
 const MaxTrustBundleAgeDays = 30
 
 const (
-	trustBundleFile = "trust-bundle.jws"
-	gatewayKeyFile  = "gateway-key.jwk.json"
+	trustBundleFile   = "trust-bundle.jws"
+	gatewayKeyFile    = "gateway-key.jwk.json"
+	pqTrustBundleFile = "trust-bundle-pq.jws"
+	gatewayPQKeyFile  = "gateway-pq-key.jwk.json"
 )
+
+// ADR 032 / DIV §5a.4 refusal texts for the `pqSignature` co-signature. Identical in every SDK.
+const (
+	PQKeyMalformedReason       = `pinned gateway ML-DSA-65 key must be a public JWK with kty "AKP", alg "ML-DSA-65" and a 1952-byte pub`
+	PQUnsupportedReason        = "a gateway ML-DSA-65 key is pinned, but this runtime has no ML-DSA-65 support — refusing the bundle"
+	PQSignatureMissingReason   = "trust bundle has no pqSignature, but a gateway ML-DSA-65 key is pinned"
+	PQSignatureMalformedReason = "trust bundle pqSignature is not a compact JWS"
+	PQSignatureHeaderReason    = "trust bundle pqSignature header is not a JSON object"
+	PQSignaturePayloadReason   = "trust bundle pqSignature covers a different payload than the RS256 signature"
+	PQSignatureInvalidReason   = "trust bundle pqSignature does not verify against the pinned gateway ML-DSA-65 key"
+)
+
+// strictUnpaddedBase64URL is RFC 7515 §2 base64url with no padding: the only spelling of an AKP pub.
+var strictUnpaddedBase64URL = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// pqKeySPKIFromJWK returns the pinned AKP JWK as an ML-DSA-65 SPKI, or nil when it is not exactly that
+// shape: a JSON object with kty "AKP", alg "ML-DSA-65", a pub of unpadded base64url decoding to the
+// raw 1952-byte key, and no priv member (a private key in the pinned file is a provisioning error).
+func pqKeySPKIFromJWK(raw json.RawMessage) []byte {
+	var k map[string]interface{}
+	if err := json.Unmarshal(raw, &k); err != nil || k == nil {
+		return nil
+	}
+	pub, ok := k["pub"].(string)
+	if _, hasPriv := k["priv"]; k["kty"] != "AKP" || k["alg"] != verify.MLDSA65 || !ok || hasPriv {
+		return nil
+	}
+	if !strictUnpaddedBase64URL.MatchString(pub) {
+		return nil
+	}
+	key, err := base64.RawURLEncoding.DecodeString(pub)
+	if err != nil || len(key) != verify.MLDSA65PublicKeyLength || base64.RawURLEncoding.EncodeToString(key) != pub {
+		return nil
+	}
+	prefix, _ := hex.DecodeString(verify.MLDSA65SPKIPrefixHex)
+	return append(prefix, key...)
+}
+
+// pqSignatureProblem is DIV §5a.4 / ADR 032 decision 5: the ML-DSA-65 co-signature, checked only after
+// RS256 verified. Header alg exactly "ML-DSA-65" (kid informational, never selects a key); payload
+// segment byte-identical to the RS256 JWS's; pure ML-DSA-65, empty context, over the co-signature's
+// own JWS signing input (RFC 9964). "" when it verifies.
+func pqSignatureProblem(pqSignature string, gatewayPQJWK json.RawMessage, payloadB64 string) string {
+	if !verify.MLDSASupported() {
+		return PQUnsupportedReason
+	}
+	spki := pqKeySPKIFromJWK(gatewayPQJWK)
+	if spki == nil {
+		return PQKeyMalformedReason
+	}
+	if pqSignature == "" {
+		return PQSignatureMissingReason
+	}
+	parts := strings.Split(jsTrim(pqSignature), ".")
+	if len(parts) != 3 {
+		return PQSignatureMalformedReason
+	}
+	headerBytes, err := decodeStrictBase64URL(parts[0])
+	if err != nil {
+		return PQSignatureHeaderReason
+	}
+	// A concrete type: a non-object header fails to decode, and JSON null decodes to a nil map.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(headerBytes, &fields); err != nil || fields == nil {
+		return PQSignatureHeaderReason
+	}
+	var alg string
+	isString := false
+	if raw, present := fields["alg"]; present && json.Unmarshal(raw, &alg) == nil && len(raw) > 0 && raw[0] == '"' {
+		isString = true
+	}
+	if !isString || alg != verify.MLDSA65 {
+		shown := "(none)"
+		if isString {
+			shown = alg
+		}
+		return "trust bundle pqSignature alg must be ML-DSA-65, got " + shown
+	}
+	if parts[1] != payloadB64 {
+		return PQSignaturePayloadReason
+	}
+	signature, err := decodeStrictBase64URL(parts[2])
+	if err != nil || !verify.VerifyMLDSA65SPKI(spki, []byte(parts[0]+"."+parts[1]), signature) {
+		return PQSignatureInvalidReason
+	}
+	return ""
+}
 
 // BundleApprover is one approver and every public key bound to them at export time.
 type BundleApprover struct {
@@ -85,7 +175,8 @@ type BundlePolicy struct {
 
 // TrustBundle is the verified payload of a div-trust-bundle-v1 JWS.
 type TrustBundle struct {
-	// V is 1, or 2 exactly when some policy entry carries RequireEnrolledDevice (DIV §5a.4).
+	// V is 3 exactly when some policy entry carries RequirePostQuantum; otherwise 2 exactly when some
+	// entry carries RequireEnrolledDevice; otherwise 1 (DIV §5a.4, ADR 032).
 	V         int              `json:"v"`
 	Type      string           `json:"type"`
 	TenantID  string           `json:"tenantId"`
@@ -115,6 +206,20 @@ type TrustBundleFiles struct {
 	JWS string
 	// GatewayJWK is the gateway public key as JWK JSON, PINNED when the bundle was exported.
 	GatewayJWK json.RawMessage
+	// PQSignature is the optional ML-DSA-65 co-signature (`pqSignature`, a compact JWS over the same
+	// payload, ADR 032). Written as `trust-bundle-pq.jws` when non-empty.
+	PQSignature string
+	// GatewayPQJWK is the optional pinned gateway ML-DSA-65 key (JWK kty "AKP"). When saved, loading
+	// REQUIRES and verifies PQSignature in addition to RS256. Written as `gateway-pq-key.jwk.json`.
+	GatewayPQJWK json.RawMessage
+}
+
+// TrustBundlePQ carries the ADR 032 co-signature inputs for VerifyTrustBundleWithPQ.
+type TrustBundlePQ struct {
+	// Signature is the bundle's `pqSignature` compact JWS ("" when absent).
+	Signature string
+	// GatewayJWK is the PINNED gateway ML-DSA-65 key (AKP JWK). Non-nil makes Signature mandatory.
+	GatewayJWK json.RawMessage
 }
 
 // ResolvedRequirement is the approval requirement RequirementFor resolved for one action.
@@ -131,6 +236,14 @@ type ResolvedRequirement struct {
 // than used to select an algorithm: trusting the token's own `alg` is the classic JWS confusion bug
 // (`none` would skip verification; an HMAC alg would verify a MAC keyed with the public key).
 func VerifyTrustBundle(jws string, gatewayJWK json.RawMessage, asOf time.Time) (*TrustBundle, error) {
+	return VerifyTrustBundleWithPQ(jws, gatewayJWK, asOf, nil)
+}
+
+// VerifyTrustBundleWithPQ is VerifyTrustBundle with the ADR 032 ML-DSA-65 co-signature. With a nil pq
+// or a nil pq.GatewayJWK, behaviour is exactly VerifyTrustBundle's (an unpinned pq.Signature is
+// ignored). With a pinned key the co-signature is REQUIRED and verified after RS256 has passed and
+// before the payload is read; a build without ML-DSA (Go < 1.27) refuses with PQUnsupportedReason.
+func VerifyTrustBundleWithPQ(jws string, gatewayJWK json.RawMessage, asOf time.Time, pq *TrustBundlePQ) (*TrustBundle, error) {
 	parts := strings.Split(jws, ".")
 	if len(parts) != 3 {
 		return nil, errors.New("trust bundle is not a compact JWS")
@@ -161,6 +274,12 @@ func VerifyTrustBundle(jws string, gatewayJWK json.RawMessage, asOf time.Time) (
 	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
 	if err != nil || rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], sig) != nil {
 		return nil, errors.New("trust bundle signature does not verify against the pinned gateway key")
+	}
+	// ADR 032: with a pinned ML-DSA-65 key the co-signature is required, after RS256 has passed.
+	if pq != nil && pq.GatewayJWK != nil {
+		if why := pqSignatureProblem(pq.Signature, pq.GatewayJWK, parts[1]); why != "" {
+			return nil, errors.New(why)
+		}
 	}
 
 	payload, err := decodeStrictBase64URL(parts[1])
@@ -236,7 +355,23 @@ func SaveTrustBundle(dir string, files TrustBundleFiles) error {
 	if err := writePrivateFile(filepath.Join(dir, trustBundleFile), []byte(files.JWS)); err != nil {
 		return err
 	}
-	return writePrivateFile(filepath.Join(dir, gatewayKeyFile), jwk.Bytes())
+	if err := writePrivateFile(filepath.Join(dir, gatewayKeyFile), jwk.Bytes()); err != nil {
+		return err
+	}
+	if files.PQSignature != "" {
+		if err := writePrivateFile(filepath.Join(dir, pqTrustBundleFile), []byte(files.PQSignature)); err != nil {
+			return err
+		}
+	}
+	if files.GatewayPQJWK != nil {
+		var pqJWK bytes.Buffer
+		if err := json.Indent(&pqJWK, files.GatewayPQJWK, "", "  "); err != nil {
+			return fmt.Errorf("gateway ML-DSA-65 key is not JSON: %w", err)
+		}
+		pqJWK.WriteString("\n")
+		return writePrivateFile(filepath.Join(dir, gatewayPQKeyFile), pqJWK.Bytes())
+	}
+	return nil
 }
 
 // LoadTrustBundle loads and verifies the bundle saved in dir. The zero asOf means time.Now().
@@ -244,6 +379,20 @@ func SaveTrustBundle(dir string, files TrustBundleFiles) error {
 // It fails closed and LOUDLY: there is deliberately no "continue without a bundle" path, because the
 // fallback would be an unverified approver set — the one thing DIV Invariant 3 forbids.
 func LoadTrustBundle(dir string, asOf time.Time) (*TrustBundle, error) {
+	// ADR 032: a pinned ML-DSA-65 key file makes the co-signature mandatory; the co-signature file
+	// alone (no pinned key) is ignored. Read first, as in the reference, so its refusal comes first.
+	var pq *TrustBundlePQ
+	pqKeyPath := filepath.Join(dir, gatewayPQKeyFile)
+	if _, err := os.Stat(pqKeyPath); err == nil {
+		raw, err := os.ReadFile(pqKeyPath)
+		if err != nil || !json.Valid(raw) {
+			return nil, errors.New(PQKeyMalformedReason)
+		}
+		pq = &TrustBundlePQ{GatewayJWK: raw}
+		if sig, err := os.ReadFile(filepath.Join(dir, pqTrustBundleFile)); err == nil {
+			pq.Signature = jsTrim(string(sig))
+		}
+	}
 	bundlePath := filepath.Join(dir, trustBundleFile)
 	jws, err := os.ReadFile(bundlePath)
 	if err != nil {
@@ -254,7 +403,7 @@ func LoadTrustBundle(dir string, asOf time.Time) (*TrustBundle, error) {
 	if err != nil || !json.Valid(jwk) {
 		return nil, fmt.Errorf("no pinned gateway key at %s", keyPath)
 	}
-	return VerifyTrustBundle(jsTrim(string(jws)), jwk, asOf)
+	return VerifyTrustBundleWithPQ(jsTrim(string(jws)), jwk, asOf, pq)
 }
 
 // ApproverAnchor builds a DID-mode trust anchor from the bundle.
@@ -349,7 +498,7 @@ func ApproverAnchorChecked(bundle *TrustBundle, limitToDids []string, purpose Bu
 // bundle's signed requesterControllers has an entry for it (DIV §5a.4).
 func RequirementFor(bundle *TrustBundle, actionType, display string, requesterDID ...string) (ResolvedRequirement, bool) {
 	_ = display // never an authorization input
-	if bundle == nil || (bundle.V != 1 && bundle.V != 2) || bundle.Type != DivTrustBundleType ||
+	if bundle == nil || (bundle.V != 1 && bundle.V != 2 && bundle.V != 3) || bundle.Type != DivTrustBundleType ||
 		(bundle.UnmatchedActionPolicy != "DENY" && bundle.UnmatchedActionPolicy != "BASELINE") {
 		return ResolvedRequirement{}, false
 	}
@@ -391,6 +540,7 @@ func RequirementFor(bundle *TrustBundle, actionType, display string, requesterDI
 			// Carried, never dropped: the offline ceremony refuses it explicitly (DIV §5a.3 step 4)
 			// and a relying party's step-3d floor built from this requirement keeps demanding it.
 			RequireEnrolledDevice: winner.RequireEnrolledDevice,
+			RequirePostQuantum:    winner.RequirePostQuantum,
 		},
 		ApproverDids: approvers,
 	}
@@ -425,7 +575,11 @@ func RequirementFor(bundle *TrustBundle, actionType, display string, requesterDI
 // every field, so what remains is the value constraints. A typed entry carries RequireEnrolledDevice
 // only as true, which version 1 never admits (DIV §5a.4).
 func validBundlePolicy(p BundlePolicy, version int) bool {
-	if p.RequireEnrolledDevice && version != 2 {
+	if p.RequireEnrolledDevice && version != 2 && version != 3 {
+		return false
+	}
+	// ADR 032: version 3 only, and never with a hardware requirement no dual witness meets.
+	if p.RequirePostQuantum && (version != 3 || p.RequireHardwareKey || len(p.AllowedAaguids) > 0) {
 		return false
 	}
 	if p.SignerClass != "human" || jsTrim(p.ActionPattern) == "" ||
@@ -454,19 +608,25 @@ func validBundlePolicy(p BundlePolicy, version int) bool {
 // rather than decoding the bytes a second time matters: encoding/json matches keys
 // case-insensitively, so a second decode could read a "Policy" that the checks never saw.
 func trustBundleFromJSON(obj map[string]interface{}) (*TrustBundle, error) {
-	// DIV §5a.4: version 2 exists only to carry requireEnrolledDevice, so a version 2 bundle with no
-	// such entry is an unsupported version — one policy has one form, and the refusal (and its order)
-	// stays exactly what a version 1 reader reports for any unknown version.
-	deviceRule := false
+	// DIV §5a.4: version 2 exists only to carry requireEnrolledDevice and version 3 only to carry
+	// requirePostQuantum, so a version 2 bundle with no device entry (or with a post-quantum entry) and
+	// a version 3 bundle with no post-quantum entry are unsupported versions — one policy has one form,
+	// and the refusal (and its order) stays exactly what a version 1 reader reports for any unknown one.
+	deviceRule, pqRule := false, false
 	if entries, ok := obj["policy"].([]interface{}); ok {
 		for _, entry := range entries {
-			if m, ok := entry.(map[string]interface{}); ok && m["requireEnrolledDevice"] == true {
-				deviceRule = true
+			if m, ok := entry.(map[string]interface{}); ok {
+				if m["requireEnrolledDevice"] == true {
+					deviceRule = true
+				}
+				if m["requirePostQuantum"] == true {
+					pqRule = true
+				}
 			}
 		}
 	}
 	v, ok := obj["v"].(float64)
-	if obj["type"] != DivTrustBundleType || !ok || (v != 1 && !(v == 2 && deviceRule)) {
+	if obj["type"] != DivTrustBundleType || !ok || (v != 1 && !(v == 2 && deviceRule && !pqRule) && !(v == 3 && pqRule)) {
 		return nil, errors.New("unsupported trust bundle type or version")
 	}
 	version := int(v)
@@ -501,15 +661,17 @@ func trustBundleFromJSON(obj map[string]interface{}) (*TrustBundle, error) {
 		approvers = append(approvers, a)
 	}
 	// A key listed as both ordinary and offline-only would undo the split the second list exists for.
+	// Compared by alias identity (ADR 032): a dual key and its P-256 component, or two dual keys
+	// sharing one, are the same key here, as are two encodings of one P-256 key.
 	ordinary := map[string]bool{}
 	for _, a := range approvers {
 		for _, k := range a.PublicKeys {
-			ordinary[k] = true
+			ordinary[verify.SigningKeyAliasIdentity(k)] = true
 		}
 	}
 	for _, a := range approvers {
 		for _, k := range a.OfflinePublicKeys {
-			if ordinary[k] {
+			if ordinary[verify.SigningKeyAliasIdentity(k)] {
 				return nil, errors.New("trust bundle lists an offline signing key as an ordinary key")
 			}
 		}
@@ -650,10 +812,18 @@ func bundlePolicyFromJSON(raw interface{}, version int) (BundlePolicy, bool) {
 	// DIV §5a.4: version 2 admits `requireEnrolledDevice: true` and nothing else under that key; a
 	// version 1 bundle never carries it, so an older reader cannot meet it read as weaker.
 	if value, present := p["requireEnrolledDevice"]; present {
-		if version != 2 || value != true {
+		if (version != 2 && version != 3) || value != true {
 			return BundlePolicy{}, false
 		}
 		out.RequireEnrolledDevice = true
+	}
+	// ADR 032: version 3 only, only `true`, and never with a hardware requirement no dual witness meets.
+	if value, present := p["requirePostQuantum"]; present {
+		aaguids, _ := p["allowedAaguids"].([]interface{})
+		if version != 3 || value != true || p["requireHardwareKey"] == true || len(aaguids) > 0 {
+			return BundlePolicy{}, false
+		}
+		out.RequirePostQuantum = true
 	}
 	pattern, ok := p["actionPattern"].(string)
 	if !ok || jsTrim(pattern) == "" {

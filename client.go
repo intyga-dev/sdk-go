@@ -30,14 +30,18 @@ type ApprovalReceipt = verify.ApprovalReceipt
 //
 // CONSUMED means the approval was real but has ALREADY BEEN REDEEMED — single-use is enforced by the
 // gateway. Treat it as not authorized: only APPROVED permits execution.
+//
+// WITHDRAWN means the requester took the challenge back before it was redeemed (Withdraw). It is
+// terminal and, like every status but APPROVED, it does not authorize.
 type ApprovalStatus string
 
 const (
-	StatusApproved ApprovalStatus = "APPROVED"
-	StatusConsumed ApprovalStatus = "CONSUMED"
-	StatusDenied   ApprovalStatus = "DENIED"
-	StatusExpired  ApprovalStatus = "EXPIRED"
-	StatusPending  ApprovalStatus = "PENDING"
+	StatusApproved  ApprovalStatus = "APPROVED"
+	StatusConsumed  ApprovalStatus = "CONSUMED"
+	StatusDenied    ApprovalStatus = "DENIED"
+	StatusExpired   ApprovalStatus = "EXPIRED"
+	StatusPending   ApprovalStatus = "PENDING"
+	StatusWithdrawn ApprovalStatus = "WITHDRAWN"
 	// StatusOfflineApproved means an OFFLINE APPROVAL authorized this — real human signatures,
 	// collected out of band at incident time because the gateway could not be reached (DIV §5a).
 	//
@@ -180,6 +184,11 @@ type AuthorizeResponse struct {
 }
 
 // ConsumeResult is returned by Consume.
+//
+// Reason is not where a refusal's cause arrives. The gateway answers a refused redemption with a 409,
+// which Consume returns as a *GatewayRefusedError: the cause is that error's Refusal field (the
+// x-intyga-refusal header, one of AuthorizationRefusals). Reason is filled only if a 2xx body carries
+// one, which the gateway does not send today.
 type ConsumeResult struct {
 	OK     bool   `json:"ok"`
 	Reason string `json:"reason,omitempty"`
@@ -374,6 +383,9 @@ func (c *Client) Authorize(ctx context.Context, actionDescription string, opts A
 // call, which made single-use redemption unreachable from this SDK entirely: the challenge stayed
 // APPROVED rather than CONSUMED, and stayed replayable by any holder of the same token until it
 // expired naturally.
+//
+// A refused redemption is a 409, returned as a *GatewayRefusedError whose Refusal names the cause
+// (already_used, withdrawn, action_mismatch, …; see AuthorizationRefusals).
 func (c *Client) Consume(ctx context.Context, nonce, target, actionType string, params map[string]interface{}) (ConsumeResult, error) {
 	var out ConsumeResult
 	if params == nil {
@@ -438,10 +450,10 @@ type RequireApprovalOptions struct {
 	//
 	// The fallback runs only when the gateway could not be ASKED: a connection failure or timeout
 	// (GatewayUnreachableError) or a 5xx raising the challenge, or maxPollErrors consecutive polling
-	// failures of those kinds. A 4xx (or any other non-2xx below 500), DENIED or EXPIRED is a human or
-	// the gateway having answered, and is returned as is — a polling streak containing one returns
-	// it. A local error (blank Target, missing credentials, an unreadable body) never falls back, and
-	// neither does a request carrying AgentContext. A completed fallback returns
+	// failures of those kinds. A 4xx (or any other non-2xx below 500), DENIED, EXPIRED or WITHDRAWN is
+	// a human, the requester or the gateway having answered, and is returned as is — a polling streak
+	// containing one returns it. A local error (blank Target, missing credentials, an unreadable body)
+	// never falls back, and neither does a request carrying AgentContext. A completed fallback returns
 	// StatusOfflineApproved, never StatusApproved. See UseOfflineApproval.
 	Offline *OfflineApprovalOptions
 }
@@ -609,6 +621,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body interface
 		}
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
 			return &GatewayRefusedError{StatusCode: res.StatusCode, Body: string(respBody),
+				Refusal: refusalFromHeader(res.Header),
 				message: fmt.Sprintf("%s %s failed: %d %s", method, path, res.StatusCode, string(respBody))}
 		}
 		if out == nil {

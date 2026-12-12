@@ -21,7 +21,44 @@ type AnchorPolicy struct {
 	// MaxAnchorLagSeconds bounds how long after the checkpoint's claimed time an EXTERNAL witness
 	// (Rekor integratedTime, TSA genTime) may first have seen the anchor. nil ⇒ DefaultMaxAnchorLagSeconds.
 	MaxAnchorLagSeconds *int64 `json:"maxAnchorLagSeconds,omitempty"`
+	// RequiredAlgorithms (ADR 032 / DEWP §5.3): for each listed algorithm, at least one anchor that
+	// COUNTS toward the quorum (same root, same position and time rules) must carry it. Only
+	// DEWP-signed (SELF / kind-less) anchors satisfy it — their signature is checked under the labelled
+	// algorithm, whereas an external witness's label is the producer's claim. An algorithm this
+	// verifier does not know (or ML-DSA-65 on a build without ML-DSA) refuses the whole quorum.
+	RequiredAlgorithms []string `json:"requiredAlgorithms,omitempty"`
+	// requiredAlgorithmsMalformed records a requiredAlgorithms decoded from JSON that is present but
+	// not an array of strings: refused, never read as "no requirement".
+	requiredAlgorithmsMalformed bool
 }
+
+// UnmarshalJSON keeps a malformed requiredAlgorithms (not an array of strings) distinguishable from
+// an absent one, so it refuses instead of failing the whole policy parse or meaning "none".
+func (p *AnchorPolicy) UnmarshalJSON(data []byte) error {
+	type policyFields AnchorPolicy
+	var decoded struct {
+		policyFields
+		RequiredAlgorithms json.RawMessage `json:"requiredAlgorithms"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*p = AnchorPolicy(decoded.policyFields)
+	p.RequiredAlgorithms = nil
+	p.requiredAlgorithmsMalformed = false
+	if decoded.RequiredAlgorithms != nil {
+		var names []string
+		if err := json.Unmarshal(decoded.RequiredAlgorithms, &names); err != nil || names == nil {
+			p.requiredAlgorithmsMalformed = true
+		} else {
+			p.RequiredAlgorithms = names
+		}
+	}
+	return nil
+}
+
+// anchorAlgorithms is the DEWP §5.2 anchor algorithm registry this verifier implements.
+var anchorAlgorithms = map[string]bool{"ES256": true, "Ed25519": true, "RSA-PSS": true, MLDSA65: true}
 
 // DefaultMaxAnchorLagSeconds is the DEWP §5.3 default time bound: an anchor witnessed later than
 // this proves only that the root existed when finally witnessed, which is exactly what re-anchoring a
@@ -117,6 +154,16 @@ func VerifyAnchorQuorumFor(anchors []SignedAnchor, root string, policy AnchorPol
 	for _, i := range policy.TrustedIssuers {
 		trusted[i] = true
 	}
+	// Validate the caller's algorithm requirement first: a malformed or unknown entry must refuse,
+	// never be read as "no requirement".
+	if policy.requiredAlgorithmsMalformed {
+		return AnchorQuorumResult{Reason: "anchor policy requiredAlgorithms must be an array of algorithm names", VerifiedIssuers: []string{}, WitnessTimes: map[string]int64{}}
+	}
+	for _, alg := range policy.RequiredAlgorithms {
+		if !anchorAlgorithms[alg] || (alg == MLDSA65 && !mlDsaSupported) {
+			return AnchorQuorumResult{Reason: fmt.Sprintf("anchor policy requires algorithm %s, which this verifier does not support", jsMarshalString(alg)), VerifiedIssuers: []string{}, WitnessTimes: map[string]int64{}}
+		}
+	}
 	verify := func(a SignedAnchor) (bool, *int64) {
 		if !IsWellFormedAnchor(a.AnchorInput) {
 			return false, nil
@@ -177,6 +224,8 @@ func VerifyAnchorQuorumFor(anchors []SignedAnchor, root string, policy AnchorPol
 		}
 	}
 	verified := map[string]bool{}
+	// countedAlgorithms: algorithms of counted SELF anchors, for RequiredAlgorithms.
+	countedAlgorithms := map[string]bool{}
 	present := map[string]bool{}
 	witnessTimes := map[string]int64{}
 	notes := []string{}
@@ -213,6 +262,9 @@ func VerifyAnchorQuorumFor(anchors []SignedAnchor, root string, policy AnchorPol
 			}
 		}
 		verified[a.Issuer] = true
+		if a.Kind == "" || a.Kind == "SELF" {
+			countedAlgorithms[a.Algorithm] = true
+		}
 	}
 	need := policy.RequiredAnchors
 	if policy.Quorum == "ALL_MUST_AGREE" && len(present) > need {
@@ -223,9 +275,21 @@ func VerifyAnchorQuorumFor(anchors []SignedAnchor, root string, policy AnchorPol
 		issuers = append(issuers, i)
 	}
 	sort.Strings(issuers)
-	r := AnchorQuorumResult{OK: len(verified) >= need && len(verified) >= 1, VerifiedIssuers: issuers, WitnessTimes: witnessTimes}
-	if !r.OK {
+	var missing []string
+	seenMissing := map[string]bool{}
+	for _, alg := range policy.RequiredAlgorithms {
+		if !countedAlgorithms[alg] && !seenMissing[alg] {
+			seenMissing[alg] = true
+			missing = append(missing, alg)
+		}
+	}
+	quorumMet := len(verified) >= need && len(verified) >= 1
+	r := AnchorQuorumResult{OK: quorumMet && len(missing) == 0, VerifiedIssuers: issuers, WitnessTimes: witnessTimes}
+	if !quorumMet {
+		// The quorum shortfall takes precedence over a missing required algorithm.
 		r.Reason = fmt.Sprintf("anchor quorum not met (%d/%d)", len(verified), need)
+	} else if len(missing) > 0 {
+		r.Reason = "no counted anchor carries required algorithm(s) " + strings.Join(missing, ", ")
 	}
 	if tsa > 0 {
 		notes = append(notes, fmt.Sprintf("%d RFC 3161 TSA anchor(s) over this root are not verified; configure RFC3161 trust/OpenSSL or inspect evidence", tsa))

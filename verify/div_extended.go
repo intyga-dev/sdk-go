@@ -294,7 +294,7 @@ func VerifyAgentAuthority(receipt ApprovalReceipt, expected AgentAuthorityExpect
 		return VerifyResult{Reason: r}, nil
 	}
 	// DIV §5 step 3e: this payload kind can never carry requireEnrolledDevice.
-	if why := enrolledDeviceStructureProblem(*f.Requirement, false); why != "" {
+	if why := signedFlagStructureProblem(*f.Requirement, false); why != "" {
 		return VerifyResult{Reason: why}, nil
 	}
 	if ok, r := checkRequirementFloor(*f.Requirement, expected.Requirement); !ok {

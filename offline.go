@@ -147,6 +147,11 @@ func CreateOfflineChallenge(in OfflineChallengeInput) (*OfflineChallenge, error)
 	if resolved.Requirement.RequireEnrolledDevice {
 		return nil, fmt.Errorf(`"%s" requires an enrolled approver device, which cannot sign offline — this action cannot be approved out of band (DIV §5a.3)`, in.ActionType)
 	}
+	// ADR 032: requirePostQuantum is defined for ordinary intents only, so no offline payload can carry
+	// it — and dropping it would sign a weaker policy than the rule's.
+	if resolved.Requirement.RequirePostQuantum {
+		return nil, fmt.Errorf(`"%s" requires a post-quantum witness, which an offline approval cannot require — this action cannot be approved out of band (DIV §5a.3)`, in.ActionType)
+	}
 
 	window := DefaultOfflineWindowMinutes
 	if in.WindowMinutes != nil {
@@ -451,7 +456,9 @@ func DecodeSignatureEnvelope(envelope string) (verify.ApprovalWitness, error) {
 type SignChallengeOptions struct {
 	// PrivateKey is the approver's offline signing key, a P-256 private key: any crypto.Signer whose
 	// public key is P-256 (*ecdsa.PrivateKey, or a KMS/HSM-backed signer), a PEM string or []byte
-	// (PKCS#8 "PRIVATE KEY" or SEC 1 "EC PRIVATE KEY"), or DER PKCS#8 []byte.
+	// (PKCS#8 "PRIVATE KEY" or SEC 1 "EC PRIVATE KEY"), or DER PKCS#8 []byte. A DUAL offline key
+	// (ADR 032) — a DualPrivateKey, or a PEM holding exactly two PKCS#8 blocks, P-256 first and
+	// ML-DSA-65 second — signs an ES256+ML-DSA-65 dual witness instead (Go 1.27+ builds only).
 	PrivateKey interface{}
 	// SignerDID is the approver's DID, as the trust bundle names them.
 	SignerDID string
@@ -499,6 +506,28 @@ func SignChallengeEnvelope(envelope string, opts SignChallengeOptions) (*SignedC
 	}
 	if !strings.HasPrefix(opts.SignerDID, "did:") {
 		return nil, errors.New("signerDid must be a DID")
+	}
+	// ADR 032: a dual key (DualPrivateKey, or a PEM with two PKCS#8 blocks) signs an ES256+ML-DSA-65
+	// dual witness, never plain ES256 with its P-256 half.
+	dual, why := readDualPrivateKey(opts.PrivateKey)
+	if why != "" {
+		return nil, errors.New(why)
+	}
+	if dual != nil {
+		signature, err := verify.SignDual(challenge.CanonicalPayload, dual.P256, dual.MLDSA)
+		if err != nil {
+			return nil, fmt.Errorf("signing failed: %w", err)
+		}
+		alg := verify.DualSigAlg
+		return &SignedChallenge{
+			Challenge: challenge,
+			Envelope: EncodeSignatureEnvelope(verify.ApprovalWitness{
+				SignerDID:       opts.SignerDID,
+				SignerPublicKey: dual.publicKey,
+				Signature:       signature,
+				SigAlg:          &alg,
+			}),
+		}, nil
 	}
 	signer, err := p256Signer(opts.PrivateKey)
 	if err != nil {
@@ -917,6 +946,8 @@ func findDelegation(dir string, bundle *TrustBundle, expected OfflineAction, req
 			// A delegation can never carry requireEnrolledDevice (DIV §4.3.2), so it can never be as
 			// strict as an ordinary rule that demands an enrolled device.
 			rule.RequireEnrolledDevice ||
+			// Nor requirePostQuantum (ADR 032), for the same reason.
+			rule.RequirePostQuantum ||
 			(rule.RequesterCannotApprove && !sealed.RequesterCannotApprove) ||
 			(rule.ExcludedSignerDIDs != nil && (sealed.ExcludedSignerDIDs == nil || !subset(*rule.ExcludedSignerDIDs, *sealed.ExcludedSignerDIDs))) ||
 			weakerAaguids {
@@ -938,6 +969,7 @@ func requirementFloorOf(rule verify.ApprovalRequirement) verify.RequirementFloor
 		RequesterCannotApprove: rule.RequesterCannotApprove,
 		RequireHardwareKey:     rule.RequireHardwareKey,
 		RequireEnrolledDevice:  rule.RequireEnrolledDevice,
+		RequirePostQuantum:     rule.RequirePostQuantum,
 		ExcludedSignerDIDs:     rule.ExcludedSignerDIDs,
 	}
 }

@@ -3,6 +3,45 @@
 All notable changes to `github.com/intyga-dev/sdk-go` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [2.4.0]
+
+- **Refused redemption now names its cause.** `GatewayRefusedError` gains `Refusal`: the closed code
+  the gateway sends in the `x-intyga-refusal` response header (`AuthorizationRefusals`:
+  `already_used`, `action_mismatch`, `expired`, `standing_lost`, `withdrawn`, …), empty for a value
+  outside the list or a header sent more than once. A refused `Consume` was and stays an error;
+  `ConsumeResult.Reason` is never populated by the gateway.
+- **`Withdraw(ctx, nonce, reason)`** — the requester takes a `PENDING` or `APPROVED` challenge back
+  before it is redeemed (`WithdrawNotNeeded`, `WithdrawExecutionRefused`, `WithdrawSuperseded`; any
+  other reason is refused locally). The gateway refuses any later `Consume` and the ledger records
+  the withdrawal. It is the requester's statement, not the approver changing their mind, and it does
+  not reach a receipt already fetched: that still verifies offline until its signed expiry.
+- `StatusWithdrawn`: terminal, never authorizing; polling ends on it and the guard refuses it.
+- Contract shared with the TypeScript, Python, Rust and Java SDKs:
+  `authorization-refusal-vectors.json`.
+- ADR 032 on the offline-approval surface (DIV 1.4.0 §5a), pinned by the post-quantum cases of
+  `offline-approval-vectors.json`:
+  - Trust bundle version 3, exactly when some policy entry carries `requirePostQuantum: true` (only
+    in v3, only as `true`, never with a hardware requirement); version 3 also admits
+    `requireEnrolledDevice`. `RequirementFor` and the step-3d floor carry the flag;
+    `CreateOfflineChallenge` refuses such a rule ("… requires a post-quantum witness, which an
+    offline approval cannot require …") and a delegation never satisfies it.
+    `PolicyRule.RequirePostQuantum`: `LostApprovalConstraints` reports it and auto-approval equality
+    compares it. The offline-vs-ordinary key split compares keys by alias identity.
+  - `VerifyTrustBundleWithPQ` / `TrustBundlePQ`: with a pinned gateway ML-DSA-65 key (AKP JWK,
+    `gateway-pq-key.jwk.json`) the `pqSignature` co-signature (`trust-bundle-pq.jws`) is required and
+    verified after RS256; without a pinned key behaviour is unchanged. `TrustBundleFiles` gains
+    `PQSignature` and `GatewayPQJWK`. `PQ*Reason` refusal texts.
+  - Dual offline signing keys: a `DualPrivateKey` or a PEM with exactly two PKCS#8 `PRIVATE KEY`
+    blocks (P-256, then ML-DSA-65) signs an `ES256+ML-DSA-65` witness, never plain ES256.
+    `GenerateDualOfflineKey`, `OfflineSigningKeyProof(Message)`, `DualKeyPEMReason`,
+    `DualKeyUnsupportedReason`. Only key blocks are counted, so an `openssl ecparam -genkey` file
+    (`EC PARAMETERS` + `EC PRIVATE KEY`) keeps signing ES256.
+- Requires `github.com/intyga-dev/verify-go/v2` v2.5.0 (`ES256+ML-DSA-65` witnesses,
+  `requirePostQuantum`, `ML-DSA-65` anchors; see its changelog).
+- ML-DSA-65 needs a Go 1.27 or later toolchain (`go1.27` build constraint; `go.mod` keeps `go 1.21`).
+  Built with an older toolchain, dual keys and a pinned PQ bundle key are refused with a stated
+  reason, never accepted.
+
 ## [2.3.2]
 
 - Requires `github.com/intyga-dev/verify-go/v2` v2.4.1 and `golang.org/x/text` v0.22.0 (was
