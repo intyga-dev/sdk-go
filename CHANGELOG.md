@@ -3,6 +3,11 @@
 All notable changes to `github.com/intyga-dev/sdk-go` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [2.4.1]
+
+- Requires `github.com/intyga-dev/verify-go/v2` v2.6.0 (was 2.5.0), which reports DEWP 1.3.0 late
+  confirmations (§4.7.4). No change to this client's own code.
+
 ## [2.4.0]
 
 - **Refused redemption now names its cause.** `GatewayRefusedError` gains `Refusal`: the closed code

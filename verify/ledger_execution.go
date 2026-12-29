@@ -233,6 +233,10 @@ type ExecutionNonceStatus struct {
 	// LateContradiction lists trusted, bound `contradicted` statements sampled after the effective
 	// deadline (§4.7.4).
 	LateContradiction []string `json:"lateContradiction"`
+	// LateConfirmation lists trusted, bound `confirmed` statements sampled after the effective
+	// deadline (§4.7.4). They never change the status, extend the window or satisfy a policy that
+	// requires confirmation.
+	LateConfirmation []string `json:"lateConfirmation"`
 	// UntrustedContradiction lists bound, in-window or late `contradicted` statements whose signature verified
 	// under a caller-provisioned key that did not establish trust — its validity could not be placed
 	// in time, or the record lay outside it (§4.7.4, §4.7.5). They cannot decide the status; they are
@@ -255,6 +259,9 @@ type ExecutionVerification struct {
 	NotReported  []string                        `json:"notReported"`
 	// LateContradicted lists nonces with a late contradiction — the alert that most needs escalation.
 	LateContradicted []string `json:"lateContradicted"`
+	// LateConfirmed lists nonces with a late confirmation: the effect was observed, but outside the
+	// window (§4.7.4).
+	LateConfirmed []string `json:"lateConfirmed"`
 	// UntrustedContradicted lists nonces with a contradiction under a provisioned key that established
 	// no trust (§4.7.4).
 	UntrustedContradicted []string `json:"untrustedContradicted"`
@@ -842,12 +849,13 @@ func EvaluateExecutionEvidence(entries []ExecutionEntry, opts ExecutionEvaluatio
 	result := ExecutionVerification{
 		Checks: []ExecutionEntryCheck{}, ByNonce: map[string]ExecutionNonceStatus{},
 		Confirmed: []string{}, Contradicted: []string{}, Unconfirmed: []string{}, Pending: []string{}, NotReported: []string{},
-		LateContradicted: []string{}, UntrustedContradicted: []string{}, DispatchConflicts: []string{},
+		LateContradicted: []string{}, LateConfirmed: []string{}, UntrustedContradicted: []string{}, DispatchConflicts: []string{},
 	}
 	evidenceSeqs := map[string][]string{}
 	// Per nonce: the governing Dispatch Record of its bound statements (first seen).
 	governingByNonce := map[string]*dispatchRecord{}
 	lateContradictions := map[string][]string{}
+	lateConfirmations := map[string][]string{}
 	untrustedContradictions := map[string][]string{}
 	continuityRecords := map[string][]continuityRecord{}
 	for _, e := range entries {
@@ -891,8 +899,11 @@ func EvaluateExecutionEvidence(entries []ExecutionEntry, opts ExecutionEvaluatio
 					check = decidedCheck("stale", withNote("Sampled before the dispatch evidence window (early).", note), s, trusted)
 				case sampledMs > deadlineMs:
 					check = decidedCheck("stale", withNote("Sampled after the dispatch evidence window (late).", note), s, trusted)
+					// Both verdicts are findings of their own (§4.7.4); neither is counted by the status.
 					if trusted && s.Verdict == "contradicted" {
 						lateContradictions[s.Nonce] = append(lateContradictions[s.Nonce], e.Seq)
+					} else if trusted {
+						lateConfirmations[s.Nonce] = append(lateConfirmations[s.Nonce], e.Seq)
 					}
 				default:
 					check = decidedCheck("verified", withNote("Statement verified and bound to its dispatch and approval.", note), s, trusted)
@@ -966,13 +977,17 @@ func EvaluateExecutionEvidence(entries []ExecutionEntry, opts ExecutionEvaluatio
 		if late == nil {
 			late = []string{}
 		}
+		lateConfirmation := lateConfirmations[nonce]
+		if lateConfirmation == nil {
+			lateConfirmation = []string{}
+		}
 		untrusted := untrustedContradictions[nonce]
 		if untrusted == nil {
 			untrusted = []string{}
 		}
 		entry := ExecutionNonceStatus{
 			Status: status, WindowCapped: capped, DispatchConflict: conflict, LateContradiction: late,
-			UntrustedContradiction: untrusted, EvidenceSeqs: evidenceSeqs[nonce],
+			LateConfirmation: lateConfirmation, UntrustedContradiction: untrusted, EvidenceSeqs: evidenceSeqs[nonce],
 		}
 		if entry.EvidenceSeqs == nil {
 			entry.EvidenceSeqs = []string{}
@@ -1002,6 +1017,9 @@ func EvaluateExecutionEvidence(entries []ExecutionEntry, opts ExecutionEvaluatio
 		}
 		if len(late) > 0 {
 			result.LateContradicted = append(result.LateContradicted, nonce)
+		}
+		if len(lateConfirmation) > 0 {
+			result.LateConfirmed = append(result.LateConfirmed, nonce)
 		}
 	}
 	return result

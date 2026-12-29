@@ -618,6 +618,8 @@ func VerifyEvidenceBundle(b EvidenceBundle, o EvidenceVerifyOptions) EvidenceVer
 		sort.Slice(nonces, func(i, j int) bool { return utf16Less(nonces[i], nonces[j]) })
 		for _, n := range nonces {
 			item := r.Execution.ByNonce[n]
+			// §4.7.4: a late confirmation does not make the status `confirmed`, so it cannot satisfy
+			// this policy; beside an in-window confirmation it is not a failure either.
 			if item.Status != "confirmed" {
 				seq := "-"
 				if item.DispatchSeq != nil {
