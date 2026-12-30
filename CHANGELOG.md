@@ -12,6 +12,7 @@ All notable changes to `github.com/intyga-dev/sdk-go` are documented here. The f
 - The `TimeoutSeconds` documentation now states the range (1 to 86,400 seconds), the hosted default (120) and
   the 300-second ceiling for an AI agent's request.
 - Requires `github.com/intyga-dev/verify-go/v2` v2.6.1 (was 2.6.0). No change to verification.
+- README: where the console exports the trust-anchor file, with a direct link.
 
 ## [2.4.1]
 
