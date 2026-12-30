@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -512,6 +513,61 @@ func TestIssuedAgentContextAndPublicLookup(t *testing.T) {
 	found, err := public.Verify(context.Background(), "hash")
 	if err != nil || !found.Verified {
 		t.Fatalf("public lookup requires credentials: %+v %v", found, err)
+	}
+}
+
+// ExpiresAt is the exact signed string, from Authorize, Status and RequireApproval alike.
+func TestSignedExpiryIsExposed(t *testing.T) {
+	const signed = "2026-12-30T10:02:00.000Z"
+	run := func(t *testing.T, created, polled string, timeout time.Duration) (AuthorizeResponse, ApprovalResult, ApprovalResult) {
+		t.Helper()
+		mux := http.NewServeMux()
+		mux.HandleFunc("/authorize", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `{"nonce":"n1","status":"PENDING"`+created+`}`)
+		})
+		mux.HandleFunc("/authorize/n1", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, polled)
+		})
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+		client := mustClient(t, ClientOptions{GatewayURL: srv.URL, Token: "t"})
+		ctx := context.Background()
+		opts := AuthorizeOptions{Target: "prod"}
+		opened, err := client.Authorize(ctx, "wire", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status, err := client.Status(ctx, "n1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		waited, err := client.RequireApproval(ctx, "wire", RequireApprovalOptions{
+			AuthorizeOptions: opts, Timeout: timeout, Interval: time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return opened, status, waited
+	}
+	field := `,"expiresAt":"` + signed + `"`
+
+	opened, status, waited := run(t, field, `{"status":"APPROVED"`+field+`}`, 5*time.Second)
+	if opened.ExpiresAt != signed || status.ExpiresAt != signed || waited.Status != StatusApproved || waited.ExpiresAt != signed {
+		t.Fatalf("not exposed verbatim: %+v %+v %+v", opened, status, waited)
+	}
+	// A wait that runs out locally still says when the approval itself ends.
+	if _, _, waited = run(t, field, `{"status":"PENDING"}`, 50*time.Millisecond); waited.Status != StatusExpired || waited.ExpiresAt != signed {
+		t.Fatalf("local expiry lost it: %+v", waited)
+	}
+	// The value from creation wins; a poll supplies it only when creation did not.
+	if _, _, waited = run(t, field, `{"status":"APPROVED","expiresAt":"2030-01-01T00:00:00.000Z"}`, 5*time.Second); waited.ExpiresAt != signed {
+		t.Fatalf("a poll replaced the value from creation: %+v", waited)
+	}
+	if _, _, waited = run(t, "", `{"status":"APPROVED"`+field+`}`, 5*time.Second); waited.ExpiresAt != signed {
+		t.Fatalf("a poll did not fill the gap: %+v", waited)
+	}
+	// A gateway that predates the field.
+	if opened, _, waited = run(t, "", `{"status":"APPROVED"}`, 5*time.Second); opened.ExpiresAt != "" || waited.ExpiresAt != "" {
+		t.Fatalf("invented an expiry: %+v %+v", opened, waited)
 	}
 }
 

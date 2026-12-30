@@ -3,6 +3,16 @@
 All notable changes to `github.com/intyga-dev/sdk-go` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [2.5.0]
+
+- **The approval's signed expiry is exposed.** `Authorize` and `Status` return `ExpiresAt`, the exact value
+  the approver signs, and `RequireApproval` keeps it on every result that came from a challenge, a locally
+  expired wait included. It limits signing, redemption and offline verification alike. Absent against a
+  gateway that does not send it.
+- The `TimeoutSeconds` documentation now states the range (1 to 86,400 seconds), the hosted default (120) and
+  the 300-second ceiling for an AI agent's request.
+- Requires `github.com/intyga-dev/verify-go/v2` v2.6.1 (was 2.6.0). No change to verification.
+
 ## [2.4.1]
 
 - Requires `github.com/intyga-dev/verify-go/v2` v2.6.0 (was 2.5.0), which reports DEWP 1.3.0 late

@@ -172,7 +172,9 @@ type AuthorizeOptions struct {
 	Params map[string]interface{}
 	// AgentContext is the RP's continuity claim (action, config digest, delegation and session).
 	AgentContext map[string]interface{}
-	// TimeoutSeconds optionally overrides the server's default challenge TTL.
+	// TimeoutSeconds optionally sets the approval's lifetime, 1 to 86,400. Zero means the gateway's
+	// default (120 on the hosted service). It covers signing, Consume and offline verification
+	// together, not only the wait for a signature. An AI_AGENT request is held to 300.
 	TimeoutSeconds int
 }
 
@@ -181,6 +183,10 @@ type AuthorizeResponse struct {
 	Nonce        string                 `json:"nonce"`
 	Status       ApprovalStatus         `json:"status"`
 	AgentContext map[string]interface{} `json:"agentContext,omitempty"`
+	// ExpiresAt is the signed expiry (RFC 3339, UTC), exactly as the approver signs it. It bounds
+	// signing, Consume and offline verification alike, so act before it. Empty from a gateway that
+	// predates the field.
+	ExpiresAt string `json:"expiresAt,omitempty"`
 }
 
 // ConsumeResult is returned by Consume.
@@ -206,6 +212,9 @@ type ApprovalResult struct {
 	AgentContext map[string]interface{} `json:"agentContext,omitempty"`
 	// Execution is DEWP §4.7 evidence for a CONSUMED approval whose dispatch was reported.
 	Execution *ExecutionState `json:"execution,omitempty"`
+	// ExpiresAt is the signed expiry, as in AuthorizeResponse. Empty from a gateway that predates the
+	// field, for a nonce the gateway does not know as yours, and on a StatusOfflineApproved result.
+	ExpiresAt string `json:"expiresAt,omitempty"`
 }
 
 // ExecutionState is DEWP §4.7 execution evidence as the gateway folds it. confirmed/contradicted come
@@ -497,7 +506,7 @@ func (c *Client) RequireApproval(ctx context.Context, actionDescription string, 
 	nonce := authRes.Nonce
 
 	expired := func() ApprovalResult {
-		return ApprovalResult{Status: StatusExpired, Nonce: nonce, AgentContext: authRes.AgentContext}
+		return ApprovalResult{Status: StatusExpired, Nonce: nonce, AgentContext: authRes.AgentContext, ExpiresAt: authRes.ExpiresAt}
 	}
 	consecutiveErrors := 0
 	// streakRefusal is the first error in the current streak of failures that was NOT "could not ask"
@@ -543,12 +552,15 @@ func (c *Client) RequireApproval(ctx context.Context, actionDescription string, 
 			if r.Status != StatusPending {
 				r.Nonce = nonce
 				r.AgentContext = authRes.AgentContext
+				if authRes.ExpiresAt != "" {
+					r.ExpiresAt = authRes.ExpiresAt
+				}
 				return r, nil
 			}
 		}
 
 		if time.Now().After(deadline) {
-			return ApprovalResult{Status: StatusExpired, Nonce: nonce, AgentContext: authRes.AgentContext}, nil
+			return expired(), nil
 		}
 		select {
 		case <-ctx.Done():

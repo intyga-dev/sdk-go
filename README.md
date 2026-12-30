@@ -85,6 +85,10 @@ if err != nil || !c.OK {
 
 > **Quorum caveat.** In `PublicKeys` mode the identity IS the key, so an M-of-N quorum counts credentials, not people — one approver whose two credentials are both listed satisfies a 2-of-N alone. For `requiredApprovals` > 1 use the DID/identity form (DIV §4.4.6).
 
+`Authorize` and `Status` both return `ExpiresAt`, the exact value the approver signs. It limits signing,
+`Consume` and offline verification alike. Pass `TimeoutSeconds` (seconds, 1 to 86,400; 120 on the hosted service when
+omitted) if you act later than that; an AI agent's request is held to 300.
+
 This example uses a **human or SERVICE key**. An `AI_AGENT` key must supply
 `AuthorizeOptions.AgentContext` and verify the signed context against independent runtime and
 session state before executing (DIV §4.3.6). The configuration digest is an RP assertion, not
